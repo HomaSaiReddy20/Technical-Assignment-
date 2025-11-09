@@ -1,0 +1,523 @@
+import React, { useState, useEffect, useRef, useMemo, useCallback, memo } from 'react';
+
+// ============================================================================
+// TYPES
+// ============================================================================
+interface DataPoint {
+  timestamp: number;
+  value: number;
+  category?: string;
+  id: string;
+}
+
+interface PerformanceMetrics {
+  fps: number;
+  memoryMB: number;
+  renderTimeMs: number;
+  dataPoints: number;
+}
+
+type ChartType = 'line' | 'bar' | 'scatter' | 'heatmap';
+type AggregationPeriod = '1min' | '5min' | '1hour' | 'none';
+
+// ============================================================================
+// DATA GENERATION
+// ============================================================================
+function generateInitialData(count = 10000): DataPoint[] {
+  const data: DataPoint[] = [];
+  const startTime = Date.now() - count * 100;
+  
+  for (let i = 0; i < count; i++) {
+    data.push({
+      timestamp: startTime + i * 100,
+      value: Math.sin(i / 50) * 50 + Math.random() * 20 + 50,
+      category: cat${i % 5},
+      id: p_${i}
+    });
+  }
+  
+  return data;
+}
+
+function generateNextPoint(lastTimestamp: number): DataPoint {
+  return {
+    timestamp: lastTimestamp + 100,
+    value: Math.sin(lastTimestamp / 5000) * 50 + Math.random() * 20 + 50,
+    category: cat${Math.floor(Math.random() * 5)},
+    id: p_${Date.now()}
+  };
+}
+
+// ============================================================================
+// PERFORMANCE MONITOR HOOK
+// ============================================================================
+function usePerformanceMonitor() {
+  const [metrics, setMetrics] = useState<PerformanceMetrics>({
+    fps: 60,
+    memoryMB: 0,
+    renderTimeMs: 0,
+    dataPoints: 0
+  });
+  
+  const frameTimesRef = useRef<number[]>([]);
+  const lastFrameTimeRef = useRef(performance.now());
+  
+  useEffect(() => {
+    let rafId: number;
+    
+    const measure = () => {
+      const now = performance.now();
+      const delta = now - lastFrameTimeRef.current;
+      lastFrameTimeRef.current = now;
+      
+      frameTimesRef.current.push(delta);
+      if (frameTimesRef.current.length > 60) {
+        frameTimesRef.current.shift();
+      }
+      
+      const avgFrameTime = frameTimesRef.current.reduce((a, b) => a + b, 0) / frameTimesRef.current.length;
+      const fps = Math.round(1000 / avgFrameTime);
+      
+      const memory = (performance as any).memory?.usedJSHeapSize 
+        ? Math.round((performance as any).memory.usedJSHeapSize / 1024 / 1024) 
+        : 0;
+      
+      setMetrics(prev => ({
+        ...prev,
+        fps: Math.min(fps, 60),
+        memoryMB: memory
+      }));
+      
+      rafId = requestAnimationFrame(measure);
+    };
+    
+    rafId = requestAnimationFrame(measure);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+  
+  return metrics;
+}
+
+// ============================================================================
+// DATA STREAM HOOK
+// ============================================================================
+function useDataStream(initialData: DataPoint[], isActive: boolean) {
+  const [data, setData] = useState<DataPoint[]>(initialData);
+  const intervalRef = useRef<number | null>(null);
+  
+  useEffect(() => {
+    if (!isActive) {
+      if (intervalRef.current) clearInterval(intervalRef.current);
+      return;
+    }
+    
+    intervalRef.current = window.setInterval(() => {
+      setData(prevData => {
+        const lastPoint = prevData[prevData.length - 1];
+        const newPoint = generateNextPoint(lastPoint.timestamp);
+        const newData = [...prevData, newPoint];
+        
+        // Sliding window: keep last 60k points
+        if (newData.length > 60000) {
+          return newData.slice(-60000);
+        }
+        return newData;
+      });
+    }, 100);
+    
+    return () => {
+      if (intervalRef.current) clearInterval(intervalRef.current);
+    };
+  }, [isActive]);
+  
+  return data;
+}
+
+// ============================================================================
+// LINE CHART COMPONENT (Canvas-based)
+// ============================================================================
+const LineChart = memo(({ data, width, height }: { data: DataPoint[]; width: number; height: number }) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const animationRef = useRef<number | null>(null);
+  
+  const bounds = useMemo(() => {
+    if (data.length === 0) return { minVal: 0, maxVal: 100, minTime: 0, maxTime: 1 };
+    
+    let minVal = Infinity, maxVal = -Infinity;
+    let minTime = data[0].timestamp;
+    let maxTime = data[data.length - 1].timestamp;
+    
+    for (const point of data) {
+      if (point.value < minVal) minVal = point.value;
+      if (point.value > maxVal) maxVal = point.value;
+    }
+    
+    return { minVal, maxVal, minTime, maxTime };
+  }, [data]);
+  
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return;
+    
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    canvas.style.width = ${width}px;
+    canvas.style.height = ${height}px;
+    ctx.scale(dpr, dpr);
+    
+    const render = () => {
+      // Clear
+      ctx.fillStyle = '#0a0a0a';
+      ctx.fillRect(0, 0, width, height);
+      
+      // Grid
+      ctx.strokeStyle = '#1a1a1a';
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= 10; i++) {
+        const y = (i / 10) * height;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        ctx.stroke();
+      }
+      
+      if (data.length < 2) return;
+      
+      // Draw line
+      ctx.beginPath();
+      ctx.strokeStyle = '#3b82f6';
+      ctx.lineWidth = 2;
+      
+      const { minVal, maxVal, minTime, maxTime } = bounds;
+      const timeRange = maxTime - minTime || 1;
+      const valRange = maxVal - minVal || 1;
+      
+      // Subsample for performance
+      const step = Math.max(1, Math.floor(data.length / width));
+      
+      for (let i = 0; i < data.length; i += step) {
+        const point = data[i];
+        const x = ((point.timestamp - minTime) / timeRange) * width;
+        const y = height - ((point.value - minVal) / valRange) * height;
+        
+        if (i === 0) {
+          ctx.moveTo(x, y);
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      
+      ctx.stroke();
+      
+      // Labels
+      ctx.fillStyle = '#888';
+      ctx.font = '12px monospace';
+      ctx.fillText(${data.length} points, 10, 20);
+      ctx.fillText(Range: ${minVal.toFixed(1)} - ${maxVal.toFixed(1)}, 10, 40);
+      
+      animationRef.current = requestAnimationFrame(render);
+    };
+    
+    animationRef.current = requestAnimationFrame(render);
+    
+    return () => {
+      if (animationRef.current) {
+        cancelAnimationFrame(animationRef.current);
+      }
+    };
+  }, [data, width, height, bounds]);
+  
+  return <canvas ref={canvasRef} className="rounded border border-gray-800" />;
+});
+
+LineChart.displayName = 'LineChart';
+
+// ============================================================================
+// BAR CHART COMPONENT
+// ============================================================================
+const BarChart = memo(({ data, width, height }: { data: DataPoint[]; width: number; height: number }) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  
+  const aggregated = useMemo(() => {
+    const buckets = new Map<string, number>();
+    data.forEach(point => {
+      const cat = point.category || 'default';
+      buckets.set(cat, (buckets.get(cat) || 0) + point.value);
+    });
+    return Array.from(buckets.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [data]);
+  
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return;
+    
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    canvas.style.width = ${width}px;
+    canvas.style.height = ${height}px;
+    ctx.scale(dpr, dpr);
+    
+    ctx.fillStyle = '#0a0a0a';
+    ctx.fillRect(0, 0, width, height);
+    
+    if (aggregated.length === 0) return;
+    
+    const maxVal = Math.max(...aggregated.map(([, v]) => v));
+    const barWidth = (width - 40) / aggregated.length;
+    
+    aggregated.forEach(([cat, val], i) => {
+      const barHeight = (val / maxVal) * (height - 40);
+      const x = 20 + i * barWidth;
+      const y = height - 20 - barHeight;
+      
+      ctx.fillStyle = hsl(${i * 60}, 70%, 50%);
+      ctx.fillRect(x, y, barWidth - 4, barHeight);
+      
+      ctx.fillStyle = '#888';
+      ctx.font = '10px monospace';
+      ctx.fillText(cat, x, height - 5);
+    });
+  }, [aggregated, width, height]);
+  
+  return <canvas ref={canvasRef} className="rounded border border-gray-800" />;
+});
+
+BarChart.displayName = 'BarChart';
+
+// ============================================================================
+// SCATTER PLOT COMPONENT
+// ============================================================================
+const ScatterPlot = memo(({ data, width, height }: { data: DataPoint[]; width: number; height: number }) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return;
+    
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    canvas.style.width = ${width}px;
+    canvas.style.height = ${height}px;
+    ctx.scale(dpr, dpr);
+    
+    ctx.fillStyle = '#0a0a0a';
+    ctx.fillRect(0, 0, width, height);
+    
+    if (data.length === 0) return;
+    
+    // Subsample
+    const step = Math.max(1, Math.floor(data.length / 5000));
+    
+    ctx.fillStyle = '#3b82f6';
+    for (let i = 0; i < data.length; i += step) {
+      const x = (i / data.length) * width;
+      const y = height - (data[i].value / 150) * height;
+      ctx.fillRect(x - 1, y - 1, 2, 2);
+    }
+  }, [data, width, height]);
+  
+  return <canvas ref={canvasRef} className="rounded border border-gray-800" />;
+});
+
+ScatterPlot.displayName = 'ScatterPlot';
+
+// ============================================================================
+// HEATMAP COMPONENT
+// ============================================================================
+const Heatmap = memo(({ data, width, height }: { data: DataPoint[]; width: number; height: number }) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  
+  const heatmapData = useMemo(() => {
+    const gridSize = 50;
+    const grid = Array(gridSize).fill(0).map(() => Array(gridSize).fill(0));
+    
+    data.forEach(point => {
+      const x = Math.floor((point.timestamp % 50000) / 1000);
+      const y = Math.floor(point.value / 3);
+      if (x >= 0 && x < gridSize && y >= 0 && y < gridSize) {
+        grid[y][x]++;
+      }
+    });
+    
+    return grid;
+  }, [data]);
+  
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return;
+    
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    canvas.style.width = ${width}px;
+    canvas.style.height = ${height}px;
+    ctx.scale(dpr, dpr);
+    
+    const cellW = width / 50;
+    const cellH = height / 50;
+    const maxVal = Math.max(...heatmapData.flat());
+    
+    heatmapData.forEach((row, y) => {
+      row.forEach((val, x) => {
+        const intensity = val / maxVal;
+        ctx.fillStyle = rgba(59, 130, 246, ${intensity});
+        ctx.fillRect(x * cellW, y * cellH, cellW, cellH);
+      });
+    });
+  }, [heatmapData, width, height]);
+  
+  return <canvas ref={canvasRef} className="rounded border border-gray-800" />;
+});
+
+Heatmap.displayName = 'Heatmap';
+
+// ============================================================================
+// MAIN DASHBOARD
+// ============================================================================
+export default function PerformanceDashboard() {
+  const [initialData] = useState(() => generateInitialData(10000));
+  const [isStreaming, setIsStreaming] = useState(true);
+  const [chartType, setChartType] = useState<ChartType>('line');
+  const [dataCount, setDataCount] = useState(10000);
+  
+  const data = useDataStream(initialData, isStreaming);
+  const metrics = usePerformanceMonitor();
+  
+  const handleDataCountChange = useCallback((count: number) => {
+    setDataCount(count);
+    window.location.reload(); // Simple reset
+  }, []);
+  
+  const chartWidth = typeof window !== 'undefined' ? Math.min(window.innerWidth - 100, 1200) : 1000;
+  const chartHeight = 400;
+  
+  return (
+    <div className="min-h-screen bg-black text-white p-8">
+      <div className="max-w-7xl mx-auto space-y-6">
+        {/* Header */}
+        <div className="flex justify-between items-start">
+          <div>
+            <h1 className="text-4xl font-bold mb-2">Performance Dashboard</h1>
+            <p className="text-gray-400">Real-time visualization @ 60fps with 10k+ data points</p>
+          </div>
+          
+          {/* Performance Metrics */}
+          <div className="bg-gray-900 rounded-lg p-4 border border-gray-800 font-mono text-sm">
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <div className="text-gray-400">FPS</div>
+                <div className={text-2xl font-bold ${metrics.fps >= 55 ? 'text-green-400' : metrics.fps >= 30 ? 'text-yellow-400' : 'text-red-400'}}>
+                  {metrics.fps}
+                </div>
+              </div>
+              <div>
+                <div className="text-gray-400">Memory</div>
+                <div className="text-2xl font-bold text-blue-400">{metrics.memoryMB}MB</div>
+              </div>
+              <div>
+                <div className="text-gray-400">Points</div>
+                <div className="text-2xl font-bold text-purple-400">{data.length.toLocaleString()}</div>
+              </div>
+              <div>
+                <div className="text-gray-400">Stream</div>
+                <div className={text-2xl font-bold ${isStreaming ? 'text-green-400' : 'text-gray-600'}}>
+                  {isStreaming ? 'ON' : 'OFF'}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        
+        {/* Controls */}
+        <div className="bg-gray-900 rounded-lg p-6 border border-gray-800 space-y-4">
+          <div className="flex gap-4 items-center flex-wrap">
+            <button
+              onClick={() => setIsStreaming(!isStreaming)}
+              className={`px-6 py-2 rounded font-semibold transition ${
+                isStreaming 
+                  ? 'bg-red-600 hover:bg-red-700' 
+                  : 'bg-green-600 hover:bg-green-700'
+              }`}
+            >
+              {isStreaming ? 'Stop Stream' : 'Start Stream'}
+            </button>
+            
+            <div className="flex gap-2">
+              {(['line', 'bar', 'scatter', 'heatmap'] as ChartType[]).map(type => (
+                <button
+                  key={type}
+                  onClick={() => setChartType(type)}
+                  className={`px-4 py-2 rounded capitalize transition ${
+                    chartType === type 
+                      ? 'bg-blue-600 text-white' 
+                      : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
+                  }`}
+                >
+                  {type}
+                </button>
+              ))}
+            </div>
+            
+            <div className="flex gap-2 items-center ml-auto">
+              <span className="text-gray-400">Stress Test:</span>
+              {[5000, 10000, 25000, 50000].map(count => (
+                <button
+                  key={count}
+                  onClick={() => handleDataCountChange(count)}
+                  className={`px-3 py-1 rounded text-sm transition ${
+                    dataCount === count 
+                      ? 'bg-purple-600 text-white' 
+                      : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
+                  }`}
+                >
+                  {count / 1000}k
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+        
+        {/* Chart Display */}
+        <div className="bg-gray-900 rounded-lg p-6 border border-gray-800">
+          <h2 className="text-xl font-semibold mb-4 capitalize">{chartType} Chart</h2>
+          <div className="flex justify-center">
+            {chartType === 'line' && <LineChart data={data} width={chartWidth} height={chartHeight} />}
+            {chartType === 'bar' && <BarChart data={data} width={chartWidth} height={chartHeight} />}
+            {chartType === 'scatter' && <ScatterPlot data={data} width={chartWidth} height={chartHeight} />}
+            {chartType === 'heatmap' && <Heatmap data={data} width={chartWidth} height={chartHeight} />}
+          </div>
+        </div>
+        
+        {/* Info Panel */}
+        <div className="bg-gray-900 rounded-lg p-6 border border-gray-800">
+          <h3 className="text-lg font-semibold mb-3">Performance Optimizations Applied</h3>
+          <ul className="space-y-2 text-sm text-gray-300">
+            <li>✓ Canvas rendering with requestAnimationFrame for smooth 60fps</li>
+            <li>✓ React.memo for chart components to prevent unnecessary re-renders</li>
+            <li>✓ useMemo for expensive data aggregations and bounds calculations</li>
+            <li>✓ Sliding window data management (max 60k points)</li>
+            <li>✓ Intelligent subsampling for large datasets</li>
+            <li>✓ Device pixel ratio handling for crisp rendering</li>
+            <li>✓ Proper cleanup in useEffect hooks</li>
+            <li>✓ Real-time FPS and memory monitoring</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  );
+}
